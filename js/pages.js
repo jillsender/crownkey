@@ -1,32 +1,13 @@
 // =============================================================
-//  CROWNKEY APP — Replaceable Editable Item List + Excel R/W
-//  - Reads & writes .xlsx / .csv via SheetJS (handles 1,000+ items)
-//  - Ignores source Excel "Item Code" by default (optional replace)
+//  CROWNKEY APP — Editable Item List + Excel Read/Write
+//  - Reads & writes .xlsx / .csv via SheetJS (1,000+ items in batches)
+//  - Adds/merges uploaded Excel rows into the item list
+//  - Ignores Excel "Item Code" by default (optional replace)
 //  - Editable product codes, descriptions, attributes, UoM, PO QTY & prices
 //  - Keeps manual price changes across re-uploads unless overwrite is enabled
 // =============================================================
 
-window.CrownkeyItemList = (function () {
-  const BATCH_SIZE = 250;
-  const PAGE_SIZE = 50;
-
-  let state = {
-    containerId: "crownkey-item-list-slot",
-    tableName: "products",
-    conflictCol: "code",
-    items: [],
-    search: "",
-    page: 1,
-    overwritePrice: false,
-    replaceCodeFromExcel: false,
-    statusMsg: "Ready.",
-    savingRowKey: null
-  };
-
-  function getClient() {
-    return window.supabaseClient || window.sb || window.supabase || null;
-  }
-
+window.CrownkeyExcelList = (function () {
   function cleanText(val) {
     if (val === null || val === undefined) return "";
     return String(val).trim();
@@ -59,7 +40,7 @@ window.CrownkeyItemList = (function () {
   function generateCode(item, index, usedCodes) {
     if (typeof window.generateProductCode === "function") {
       const customCode = cleanText(window.generateProductCode(item, index, usedCodes));
-      if (customCode) {
+      if (customCode && !usedCodes.has(customCode)) {
         usedCodes.add(customCode);
         return customCode;
       }
@@ -72,6 +53,169 @@ window.CrownkeyItemList = (function () {
     } while (usedCodes.has(code));
     usedCodes.add(code);
     return code;
+  }
+
+  /**
+   * Reads an uploaded Excel/CSV File and adds/updates rows in existingItems.
+   */
+  async function readAndAddToItemList(file, existingItems = [], options = {}) {
+    if (!file) {
+      return {
+        items: Array.isArray(existingItems) ? [...existingItems] : [],
+        summary: { totalRows: 0, newCount: 0, updatedCount: 0, skipped: 0 }
+      };
+    }
+    if (!window.XLSX) {
+      throw new Error("XLSX library is not loaded. Check index.html.");
+    }
+
+    const overwritePrice = Boolean(options.overwritePrice);
+    const replaceCodeFromExcel = Boolean(options.replaceCodeFromExcel);
+
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: "array" });
+    const sheetName = wb.SheetNames.includes("Price-list") ? "Price-list" : wb.SheetNames[0];
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: "" });
+
+    const list = Array.isArray(existingItems) ? [...existingItems] : [];
+    const indexByKey = new Map();
+    const usedCodes = new Set();
+
+    list.forEach((item, i) => {
+      if (item.code) usedCodes.add(cleanText(item.code));
+      const key = buildMatchKey(item.description ?? item.name, item.attribute);
+      if (key !== "::") indexByKey.set(key, i);
+    });
+
+    let newCount = 0;
+    let updatedCount = 0;
+    let skipped = 0;
+
+    rows.forEach((raw, idx) => {
+      const description = cleanText(raw["Description"] ?? raw["description"] ?? raw["Name"]);
+      if (!description) {
+        skipped += 1;
+        return;
+      }
+
+      const attribute = cleanText(raw["Attribute"] ?? raw["attribute"]);
+      const uom = normalizeUom(raw["UoM"] ?? raw["uom"]);
+      const poQty = cleanNumber(raw["PO QTY"] ?? raw["po_qty"], 0);
+      const excelCost = cleanNumber(raw["Unit Cost"] ?? raw["unit_cost"], 0);
+      const excelCode = cleanText(raw["Item Code"] ?? raw["item_code"]);
+
+      const candidate = { description, attribute };
+      const matchKey = buildMatchKey(description, attribute);
+
+      if (indexByKey.has(matchKey)) {
+        const existingIdx = indexByKey.get(matchKey);
+        const existing = list[existingIdx];
+        const finalCost = overwritePrice
+          ? excelCost
+          : cleanNumber(existing.unit_cost, excelCost);
+        const finalCode = replaceCodeFromExcel && excelCode
+          ? excelCode
+          : (cleanText(existing.code) || generateCode(candidate, idx, usedCodes));
+
+        usedCodes.add(finalCode);
+
+        list[existingIdx] = {
+          ...existing,
+          code: finalCode,
+          name: attribute ? `${description} (${attribute})` : description,
+          description,
+          attribute,
+          uom,
+          po_qty: poQty,
+          unit_cost: finalCost
+        };
+        updatedCount += 1;
+      } else {
+        const code = replaceCodeFromExcel && excelCode
+          ? excelCode
+          : generateCode({ description, attribute, uom, poQty, unitCost: excelCost }, idx, usedCodes);
+
+        usedCodes.add(code);
+
+        list.push({
+          code,
+          name: attribute ? `${description} (${attribute})` : description,
+          description,
+          attribute,
+          uom,
+          po_qty: poQty,
+          unit_cost: excelCost
+        });
+        indexByKey.set(matchKey, list.length - 1);
+        newCount += 1;
+      }
+    });
+
+    return {
+      items: list,
+      summary: {
+        sheetName,
+        totalRows: rows.length,
+        newCount,
+        updatedCount,
+        skipped
+      }
+    };
+  }
+
+  /**
+   * Writes/exports item list rows to a downloadable .xlsx file.
+   */
+  function writeItemListToExcel(items = [], fileName = "crownkey-item-list.xlsx") {
+    if (!window.XLSX) {
+      throw new Error("XLSX library is not loaded. Check index.html.");
+    }
+
+    const exportRows = (items || []).map((p) => ({
+      "Product Code": p.code ?? "",
+      "Description": p.description ?? p.name ?? "",
+      "Attribute": p.attribute ?? "",
+      "UoM": p.uom ?? "Numbers",
+      "PO QTY": p.po_qty ?? 0,
+      "Unit Cost": p.unit_cost ?? 0
+    }));
+
+    const ws = XLSX.utils.json_to_sheet(exportRows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Item List");
+    XLSX.writeFile(wb, fileName);
+  }
+
+  return {
+    cleanText,
+    cleanNumber,
+    normalizeUom,
+    buildMatchKey,
+    generateCode,
+    readAndAddToItemList,
+    writeItemListToExcel
+  };
+})();
+
+window.CrownkeyItemList = (function () {
+  const BATCH_SIZE = 250;
+  const PAGE_SIZE = 50;
+
+  let state = {
+    containerId: "crownkey-item-list-slot",
+    tableName: "products",
+    conflictCol: "code",
+    items: [],
+    search: "",
+    page: 1,
+    overwritePrice: false,
+    replaceCodeFromExcel: false,
+    statusMsg: "Ready.",
+    savingRowKey: null
+  };
+
+  function getClient() {
+    return window.supabaseClient || window.sb || window.supabase || null;
   }
 
   function escapeAttr(val) {
@@ -116,6 +260,7 @@ window.CrownkeyItemList = (function () {
     const idx = state.items.findIndex((p) => rowKey(p) === String(key));
     if (idx === -1) return;
 
+    const { cleanText, cleanNumber, normalizeUom } = window.CrownkeyExcelList;
     const current = state.items[idx];
     const oldCode = cleanText(current.code);
     const nextCode = updates.code !== undefined ? cleanText(updates.code) || oldCode : oldCode;
@@ -179,6 +324,7 @@ window.CrownkeyItemList = (function () {
   }
 
   async function addRow() {
+    const { cleanText, generateCode } = window.CrownkeyExcelList;
     const usedCodes = new Set(state.items.map((p) => cleanText(p.code)).filter(Boolean));
     const newCode = generateCode({ description: "New Item" }, state.items.length, usedCodes);
     const newItem = {
@@ -212,102 +358,32 @@ window.CrownkeyItemList = (function () {
 
   async function importExcel(file) {
     if (!file) return;
-    if (!window.XLSX) {
-      state.statusMsg = "SheetJS (XLSX) library did not load.";
-      render();
-      return;
-    }
-
     try {
-      state.statusMsg = "Reading Excel file...";
+      state.statusMsg = "Reading Excel file and adding to item list...";
       render();
 
-      const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: "array" });
-      const sheetName = wb.SheetNames.includes("Price-list") ? "Price-list" : wb.SheetNames[0];
-      const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: "" });
-
-      const existingMap = new Map();
-      const usedCodes = new Set();
-      for (const p of state.items) {
-        if (p.code) usedCodes.add(cleanText(p.code));
-        const mk = buildMatchKey(p.description ?? p.name, p.attribute);
-        if (mk !== "::") existingMap.set(mk, p);
-      }
-
-      const records = [];
-      let newCount = 0;
-      let updatedCount = 0;
-      let skipped = 0;
-
-      rows.forEach((raw, idx) => {
-        const description = cleanText(raw["Description"] ?? raw["description"] ?? raw["Name"]);
-        if (!description) {
-          skipped += 1;
-          return;
-        }
-        const attribute = cleanText(raw["Attribute"] ?? raw["attribute"]);
-        const uom = normalizeUom(raw["UoM"] ?? raw["uom"]);
-        const poQty = cleanNumber(raw["PO QTY"] ?? raw["po_qty"], 0);
-        const excelCost = cleanNumber(raw["Unit Cost"] ?? raw["unit_cost"], 0);
-        const excelCode = cleanText(raw["Item Code"] ?? raw["item_code"]);
-
-        const matchKey = buildMatchKey(description, attribute);
-        const existing = existingMap.get(matchKey);
-
-        if (existing) {
-          const finalCost = state.overwritePrice ? excelCost : cleanNumber(existing.unit_cost, excelCost);
-          const finalCode = state.replaceCodeFromExcel && excelCode
-            ? excelCode
-            : (cleanText(existing.code) || generateCode({ description, attribute }, idx, usedCodes));
-          usedCodes.add(finalCode);
-
-          records.push({
-            ...(existing.id !== undefined && existing.id !== null ? { id: existing.id } : {}),
-            code: finalCode,
-            name: attribute ? `${description} (${attribute})` : description,
-            description,
-            attribute,
-            uom,
-            po_qty: poQty,
-            unit_cost: finalCost
-          });
-          updatedCount += 1;
-        } else {
-          const code = state.replaceCodeFromExcel && excelCode
-            ? excelCode
-            : generateCode({ description, attribute, uom, poQty, unitCost: excelCost }, idx, usedCodes);
-          usedCodes.add(code);
-
-          records.push({
-            code,
-            name: attribute ? `${description} (${attribute})` : description,
-            description,
-            attribute,
-            uom,
-            po_qty: poQty,
-            unit_cost: excelCost
-          });
-          newCount += 1;
-        }
+      const result = await window.CrownkeyExcelList.readAndAddToItemList(file, state.items, {
+        overwritePrice: state.overwritePrice,
+        replaceCodeFromExcel: state.replaceCodeFromExcel
       });
+
+      state.items = result.items;
 
       const client = getClient();
       if (client && typeof client.from === "function") {
-        for (let i = 0; i < records.length; i += BATCH_SIZE) {
-          const batch = records.slice(i, i + BATCH_SIZE);
+        for (let i = 0; i < state.items.length; i += BATCH_SIZE) {
+          const batch = state.items.slice(i, i + BATCH_SIZE);
           const { error } = await client.from(state.tableName).upsert(batch, { onConflict: state.conflictCol });
           if (error) throw new Error(`Batch at row ${i + 1}: ${error.message}`);
-          state.statusMsg = `Uploaded ${Math.min(i + BATCH_SIZE, records.length)} / ${records.length} items...`;
+          state.statusMsg = `Saving ${Math.min(i + BATCH_SIZE, state.items.length)} / ${state.items.length} items...`;
           render();
         }
         await loadProducts();
       } else {
-        state.items = records;
         render();
       }
 
-      state.statusMsg = `Imported ${records.length} items (${newCount} new, ${updatedCount} matched, ${skipped} skipped).`;
+      state.statusMsg = `Added/updated ${result.summary.newCount + result.summary.updatedCount} items (${result.summary.newCount} new, ${result.summary.updatedCount} matched, ${result.summary.skipped} skipped).`;
       render();
     } catch (err) {
       state.statusMsg = `Import failed: ${err.message}`;
@@ -316,23 +392,14 @@ window.CrownkeyItemList = (function () {
   }
 
   function exportExcel() {
-    if (!window.XLSX) {
-      state.statusMsg = "SheetJS (XLSX) library did not load.";
+    try {
+      window.CrownkeyExcelList.writeItemListToExcel(state.items, "crownkey-item-list.xlsx");
+      state.statusMsg = `Exported ${state.items.length} items to crownkey-item-list.xlsx.`;
       render();
-      return;
+    } catch (err) {
+      state.statusMsg = `Export failed: ${err.message}`;
+      render();
     }
-    const rows = state.items.map((p) => ({
-      "Product Code": p.code ?? "",
-      "Description": p.description ?? p.name ?? "",
-      "Attribute": p.attribute ?? "",
-      "UoM": p.uom ?? "Numbers",
-      "PO QTY": p.po_qty ?? 0,
-      "Unit Cost": p.unit_cost ?? 0
-    }));
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Item List");
-    XLSX.writeFile(wb, "crownkey-item-list.xlsx");
   }
 
   function getFiltered() {
@@ -504,5 +571,4 @@ window.CrownkeyItemList = (function () {
     }
   });
 
-  return { init, reload: loadProducts };
-})();
+  return {
