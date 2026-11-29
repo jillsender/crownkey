@@ -1,11 +1,19 @@
 // =============================================================
-//  CROWNKEY APP — Editable Item List + Excel Read/Write
-//  - Reads & writes .xlsx / .csv via SheetJS (1,000+ items in batches)
-//  - Adds/merges uploaded Excel rows into the item list
-//  - Ignores Excel "Item Code" by default (optional replace)
-//  - Editable product codes, descriptions, attributes, UoM, PO QTY & prices
-//  - Keeps manual price changes across re-uploads unless overwrite is enabled
+//  CROWNKEY APP — Safe Page Loader + Editable Item List + Excel R/W
 // =============================================================
+
+(function hideInitialLoader() {
+  function dismissLoader() {
+    const loader = document.getElementById("ckLoadingScreen") || document.querySelector(".loading");
+    if (loader) loader.classList.add("hidden");
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", dismissLoader, { once: true });
+  } else {
+    dismissLoader();
+  }
+  window.addEventListener("load", dismissLoader, { once: true });
+})();
 
 window.CrownkeyExcelList = (function () {
   function cleanText(val) {
@@ -39,11 +47,13 @@ window.CrownkeyExcelList = (function () {
 
   function generateCode(item, index, usedCodes) {
     if (typeof window.generateProductCode === "function") {
-      const customCode = cleanText(window.generateProductCode(item, index, usedCodes));
-      if (customCode && !usedCodes.has(customCode)) {
-        usedCodes.add(customCode);
-        return customCode;
-      }
+      try {
+        const customCode = cleanText(window.generateProductCode(item, index, usedCodes));
+        if (customCode && !usedCodes.has(customCode)) {
+          usedCodes.add(customCode);
+          return customCode;
+        }
+      } catch (_) {}
     }
     let seq = index + 1;
     let code = "";
@@ -55,9 +65,6 @@ window.CrownkeyExcelList = (function () {
     return code;
   }
 
-  /**
-   * Reads an uploaded Excel/CSV File and adds/updates rows in existingItems.
-   */
   async function readAndAddToItemList(file, existingItems = [], options = {}) {
     if (!file) {
       return {
@@ -66,7 +73,7 @@ window.CrownkeyExcelList = (function () {
       };
     }
     if (!window.XLSX) {
-      throw new Error("XLSX library is not loaded. Check index.html.");
+      throw new Error("XLSX library is not loaded.");
     }
 
     const overwritePrice = Boolean(options.overwritePrice);
@@ -153,24 +160,14 @@ window.CrownkeyExcelList = (function () {
 
     return {
       items: list,
-      summary: {
-        sheetName,
-        totalRows: rows.length,
-        newCount,
-        updatedCount,
-        skipped
-      }
+      summary: { sheetName, totalRows: rows.length, newCount, updatedCount, skipped }
     };
   }
 
-  /**
-   * Writes/exports item list rows to a downloadable .xlsx file.
-   */
   function writeItemListToExcel(items = [], fileName = "crownkey-item-list.xlsx") {
     if (!window.XLSX) {
-      throw new Error("XLSX library is not loaded. Check index.html.");
+      throw new Error("XLSX library is not loaded.");
     }
-
     const exportRows = (items || []).map((p) => ({
       "Product Code": p.code ?? "",
       "Description": p.description ?? p.name ?? "",
@@ -179,7 +176,6 @@ window.CrownkeyExcelList = (function () {
       "PO QTY": p.po_qty ?? 0,
       "Unit Cost": p.unit_cost ?? 0
     }));
-
     const ws = XLSX.utils.json_to_sheet(exportRows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Item List");
@@ -215,7 +211,12 @@ window.CrownkeyItemList = (function () {
   };
 
   function getClient() {
-    return window.supabaseClient || window.sb || window.supabase || null;
+    try {
+      const c = window.supabaseClient || window.sb || window.supabase;
+      return c && typeof c.from === "function" ? c : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   function escapeAttr(val) {
@@ -232,8 +233,8 @@ window.CrownkeyItemList = (function () {
 
   async function loadProducts() {
     const client = getClient();
-    if (!client || typeof client.from !== "function") {
-      state.statusMsg = "No Supabase client detected; working with current session list.";
+    if (!client) {
+      state.statusMsg = "Ready (local mode — upload Excel or add items).";
       render();
       return;
     }
@@ -241,17 +242,21 @@ window.CrownkeyItemList = (function () {
     state.statusMsg = "Loading products...";
     render();
 
-    const { data, error } = await client
-      .from(state.tableName)
-      .select("*")
-      .order("code", { ascending: true })
-      .range(0, 9999);
+    try {
+      const { data, error } = await client
+        .from(state.tableName)
+        .select("*")
+        .order("code", { ascending: true })
+        .range(0, 9999);
 
-    if (error) {
-      state.statusMsg = `Load error: ${error.message}`;
-    } else {
-      state.items = Array.isArray(data) ? data : [];
-      state.statusMsg = `${state.items.length} products loaded.`;
+      if (error) {
+        state.statusMsg = `Load notice: ${error.message}`;
+      } else {
+        state.items = Array.isArray(data) ? data : [];
+        state.statusMsg = `${state.items.length} products in item list.`;
+      }
+    } catch (err) {
+      state.statusMsg = `Load error: ${err.message}`;
     }
     render();
   }
@@ -286,37 +291,41 @@ window.CrownkeyItemList = (function () {
     render();
 
     const client = getClient();
-    if (client && typeof client.from === "function") {
-      const payload = {
-        ...(updatedItem.id !== undefined && updatedItem.id !== null ? { id: updatedItem.id } : {}),
-        code: updatedItem.code,
-        name: updatedItem.name,
-        description: updatedItem.description,
-        attribute: updatedItem.attribute,
-        uom: updatedItem.uom,
-        po_qty: updatedItem.po_qty,
-        unit_cost: updatedItem.unit_cost
-      };
+    if (client) {
+      try {
+        const payload = {
+          ...(updatedItem.id !== undefined && updatedItem.id !== null ? { id: updatedItem.id } : {}),
+          code: updatedItem.code,
+          name: updatedItem.name,
+          description: updatedItem.description,
+          attribute: updatedItem.attribute,
+          uom: updatedItem.uom,
+          po_qty: updatedItem.po_qty,
+          unit_cost: updatedItem.unit_cost
+        };
 
-      let error = null;
-      if (updatedItem.id !== undefined && updatedItem.id !== null) {
-        const res = await client.from(state.tableName).update(payload).eq("id", updatedItem.id);
-        error = res.error;
-      } else {
-        const upRes = await client.from(state.tableName).upsert(payload, { onConflict: state.conflictCol });
-        error = upRes.error;
-        if (!error && oldCode && oldCode !== nextCode) {
-          await client.from(state.tableName).delete().eq(state.conflictCol, oldCode);
+        let error = null;
+        if (updatedItem.id !== undefined && updatedItem.id !== null) {
+          const res = await client.from(state.tableName).update(payload).eq("id", updatedItem.id);
+          error = res.error;
+        } else {
+          const upRes = await client.from(state.tableName).upsert(payload, { onConflict: state.conflictCol });
+          error = upRes.error;
+          if (!error && oldCode && oldCode !== nextCode) {
+            await client.from(state.tableName).delete().eq(state.conflictCol, oldCode);
+          }
         }
-      }
 
-      state.statusMsg = error
-        ? `Save error (${nextCode}): ${error.message}`
-        : oldCode !== nextCode
-          ? `Replaced code ${oldCode} → ${nextCode}.`
-          : `Saved ${nextCode} (Unit Cost: ${nextCost}).`;
+        state.statusMsg = error
+          ? `Save error (${nextCode}): ${error.message}`
+          : oldCode !== nextCode
+            ? `Replaced code ${oldCode} → ${nextCode}.`
+            : `Saved ${nextCode} (Unit Cost: ${nextCost}).`;
+      } catch (err) {
+        state.statusMsg = `Save error: ${err.message}`;
+      }
     } else {
-      state.statusMsg = `Updated ${nextCode} locally.`;
+      state.statusMsg = `Updated ${nextCode}.`;
     }
 
     state.savingRowKey = null;
@@ -347,11 +356,15 @@ window.CrownkeyItemList = (function () {
     state.items = state.items.filter((p) => rowKey(p) !== String(key));
 
     const client = getClient();
-    if (client && typeof client.from === "function") {
-      const { error } = target.id !== undefined && target.id !== null
-        ? await client.from(state.tableName).delete().eq("id", target.id)
-        : await client.from(state.tableName).delete().eq(state.conflictCol, target.code);
-      state.statusMsg = error ? `Delete error: ${error.message}` : `Deleted ${target.code}.`;
+    if (client) {
+      try {
+        const { error } = target.id !== undefined && target.id !== null
+          ? await client.from(state.tableName).delete().eq("id", target.id)
+          : await client.from(state.tableName).delete().eq(state.conflictCol, target.code);
+        state.statusMsg = error ? `Delete error: ${error.message}` : `Deleted ${target.code}.`;
+      } catch (err) {
+        state.statusMsg = `Delete error: ${err.message}`;
+      }
     }
     render();
   }
@@ -359,7 +372,7 @@ window.CrownkeyItemList = (function () {
   async function importExcel(file) {
     if (!file) return;
     try {
-      state.statusMsg = "Reading Excel file and adding to item list...";
+      state.statusMsg = "Reading Excel file...";
       render();
 
       const result = await window.CrownkeyExcelList.readAndAddToItemList(file, state.items, {
@@ -370,7 +383,7 @@ window.CrownkeyItemList = (function () {
       state.items = result.items;
 
       const client = getClient();
-      if (client && typeof client.from === "function") {
+      if (client) {
         for (let i = 0; i < state.items.length; i += BATCH_SIZE) {
           const batch = state.items.slice(i, i + BATCH_SIZE);
           const { error } = await client.from(state.tableName).upsert(batch, { onConflict: state.conflictCol });
@@ -411,6 +424,9 @@ window.CrownkeyItemList = (function () {
   }
 
   function render() {
+    const loader = document.getElementById("ckLoadingScreen") || document.querySelector(".loading");
+    if (loader) loader.classList.add("hidden");
+
     const el = document.getElementById(state.containerId);
     if (!el) return;
 
@@ -565,10 +581,13 @@ window.CrownkeyItemList = (function () {
     loadProducts();
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
-    if (document.getElementById(state.containerId)) {
-      init();
-    }
-  });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      if (document.getElementById(state.containerId)) init();
+    }, { once: true });
+  } else if (document.getElementById(state.containerId)) {
+    init();
+  }
 
-  return {
+  return { init, reload: loadProducts };
+})();
