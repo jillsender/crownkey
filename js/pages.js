@@ -765,15 +765,158 @@
   // =====================================================================
   //  ITEM LIST (our item codes)
   // =====================================================================
+  P._excelRows = [];
+
+  function parseExcelSheetToItems(workbook) {
+    const firstSheetName = workbook.SheetNames[0];
+    if (!firstSheetName) return [];
+    const sheet = workbook.Sheets[firstSheetName];
+    const rawRows = window.XLSX.utils.sheet_to_json(sheet, { defval: '' });
+    if (!rawRows.length) return [];
+
+    const normKey = (k) => String(k || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const pick = (obj, keys) => {
+      for (const k of keys) {
+        if (obj[k] !== undefined && String(obj[k]).trim() !== '') return String(obj[k]).trim();
+      }
+      return '';
+    };
+    const supByName = (name) => {
+      if (!name) return null;
+      const target = name.trim().toLowerCase();
+      const hit = ((S.d && S.d.suppliers) || []).find((s) => String(s.name || '').trim().toLowerCase() === target);
+      return hit ? hit.id : null;
+    };
+
+    return rawRows
+      .map((r) => {
+        const row = {};
+        Object.keys(r).forEach((k) => { row[normKey(k)] = r[k]; });
+        const description = pick(row, ['description', 'item', 'item_description', 'name', 'product']);
+        if (!description) return null;
+
+        const attribute = pick(row, ['attribute', 'attributes', 'spec', 'specification', 'size', 'details']);
+        const uom = (pick(row, ['uom', 'unit', 'unit_of_measure']) || 'NOS').toUpperCase();
+        const category = pick(row, ['category', 'cat', 'group']);
+        const buyRaw = pick(row, ['buy_price', 'buy', 'cost', 'unit_cost', 'last_buy', 'last_buy_price']);
+        const sellRaw = pick(row, ['sell_price', 'sell', 'price', 'unit_price', 'last_sell', 'last_sell_price']);
+        const supRaw = pick(row, ['supplier', 'supplier_name', 'usual_supplier', 'vendor']);
+        const notes = pick(row, ['notes', 'note', 'remark', 'remarks']);
+
+        return {
+          description,
+          attribute,
+          uom,
+          category,
+          buy_price: U.num(buyRaw),
+          sell_price: U.num(sellRaw),
+          supplier_name: supRaw,
+          supplier_id: supByName(supRaw),
+          notes,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  function renderExcelPreviewHtml(rows) {
+    if (!rows || !rows.length) return '';
+    const adm = isAdmin();
+    return `
+      <div class="card stack" id="excel-preview" style="border:2px solid var(--primary)">
+        <div class="spread">
+          <div>
+            <h2 style="margin:0">Excel import preview (${rows.length} item${rows.length === 1 ? '' : 's'})</h2>
+            <div class="small muted">Each row will be added to the item list with a new item code on confirm.</div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn sm" data-act="cancelexcel">Cancel</button>
+            <button type="button" class="btn sm primary" data-act="confirmexcel">${U.icon('check', 16)} Add ${rows.length} to item list</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Description</th>
+                <th>Attribute</th>
+                <th>UoM</th>
+                <th>Category</th>
+                ${adm ? '<th class="right private">Buy price</th>' : ''}
+                <th class="right">Sell price</th>
+                ${adm ? '<th class="private">Supplier</th>' : ''}
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map((r, idx) => `
+                <tr>
+                  <td class="muted">${idx + 1}</td>
+                  <td><b>${esc(r.description)}</b></td>
+                  <td class="small muted">${esc(r.attribute || '')}</td>
+                  <td>${esc(r.uom || 'NOS')}</td>
+                  <td class="small">${esc(r.category || '')}</td>
+                  ${adm ? `<td class="num private">${U.num(r.buy_price) ? U.price(r.buy_price) : '—'}</td>` : ''}
+                  <td class="num">${U.num(r.sell_price) ? U.price(r.sell_price) : '—'}</td>
+                  ${adm ? `<td class="private small">${esc(r.supplier_name || (r.supplier_id ? supName(r.supplier_id) : '—'))}</td>` : ''}
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
   P.items = (q) => {
     const adm = isAdmin(); const search = (q.q || '').toLowerCase();
     let list = S.d.items.slice().sort((a, b) => String(a.code).localeCompare(String(b.code)));
     if (search) list = list.filter((i) => [i.code, i.description, i.attribute, i.category, supName(i.supplier_id)].join(' ').toLowerCase().includes(search));
     const ed = q.edit === 'new' ? { uom: 'NOS' } : q.edit ? byId('items', q.edit) : null;
     const used = (id) => S.d.job_items.filter((x) => x.item_id === id).length;
-    after((root) => { const s = $('#itemsearch', root); s.addEventListener('keydown', (e) => { if (e.key === 'Enter') location.hash = '#/items?q=' + encodeURIComponent(s.value); }); });
-    return head('Item list', 'Buying & stock', `<a class="btn primary" href="#/items?edit=new">${U.icon('plus')} Add item</a>`) + `
-    <div class="note blue">${U.icon('info')} Every item gets our own code (${esc((S.d.items[0] || {}).code || 'CK-00001')} …). New items are added here automatically when you save an RFQ. Codes are printed on invoices, delivery notes and credit notes. The last buy and sell price are remembered for the next quotation.</div>
+    after((root) => {
+      const s = $('#itemsearch', root);
+      if (s) s.addEventListener('keydown', (e) => { if (e.key === 'Enter') location.hash = '#/items?q=' + encodeURIComponent(s.value); });
+
+      const fileInput = $('#excelitems', root);
+      const statusBox = $('#excelmsg', root);
+      if (fileInput) {
+        fileInput.addEventListener('change', async (e) => {
+          const file = e.target.files && e.target.files[0];
+          e.target.value = '';
+          if (!file) return;
+
+          if (!window.XLSX) {
+            statusBox.innerHTML = `<div class="note amber">Excel parser is still loading — wait a moment and try again.</div>`;
+            return;
+          }
+
+          try {
+            const buf = await file.arrayBuffer();
+            const wb = window.XLSX.read(buf, { type: 'array' });
+            const parsed = parseExcelSheetToItems(wb);
+            if (!parsed.length) {
+              P._excelRows = [];
+              statusBox.innerHTML = `<div class="note amber">No valid item rows found in <b>${esc(file.name)}</b>. Make sure there is a <b>Description</b> (or <b>Item</b> / <b>Name</b>) column with values.</div>`;
+              rerender();
+              return;
+            }
+            P._excelRows = parsed;
+            statusBox.innerHTML = `<div class="note green">${U.icon('check')} Read <b>${parsed.length}</b> item(s) from <b>${esc(file.name)}</b>. Review below and click <b>Add to item list</b>.</div>`;
+            rerender();
+          } catch (err) {
+            P._excelRows = [];
+            statusBox.innerHTML = `<div class="note amber">Could not read Excel file: ${esc(err.message)}</div>`;
+            rerender();
+          }
+        });
+      }
+    });
+    const headerActions = `
+      <label class="btn" style="cursor:pointer">${U.icon('plus')} Import Excel<input type="file" id="excelitems" accept=".xlsx,.xls,.csv" class="hidden"></label>
+      <a class="btn primary" href="#/items?edit=new">${U.icon('plus')} Add item</a>`;
+    return head('Item list', 'Buying & stock', headerActions) + `
+    <div id="excelmsg"></div>
+    ${renderExcelPreviewHtml(P._excelRows)}
+    <div class="note blue">${U.icon('info')} Every item gets our own code (${esc((S.d.items[0] || {}).code || 'CK-00001')} …). New items are added here automatically when you save an RFQ or import an Excel sheet. Codes are printed on invoices, delivery notes and credit notes. The last buy and sell price are remembered for the next quotation.</div>
     ${ed ? `<form class="card stack" data-form="item"><h2>${ed.id ? 'Edit ' + esc(ed.code) : 'New item'}</h2><input type="hidden" name="id" value="${esc(ed.id || '')}">
       <div class="grid">${field('Description *', inp('description', ed.description, 'required'))}${field('Attribute / size / spec', inp('attribute', ed.attribute))}
       ${field('UoM', inp('uom', ed.uom || 'NOS'))}${field('Category', inp('category', ed.category))}
@@ -784,7 +927,43 @@
     <div class="card flush"><div class="table-wrap"><table><thead><tr><th>Code</th><th>Description</th><th>UoM</th>${adm ? '<th class="right private">Last buy</th>' : ''}<th class="right">Last sell</th>${adm ? '<th class="private">Usual supplier</th>' : ''}<th class="right">In stock</th><th class="right">Quoted</th><th></th></tr></thead>
     <tbody>${list.map((i) => { const stq = C.stockOf(i.id); return `<tr><td><b>${esc(i.code)}</b></td><td><b>${esc(i.description)}</b><div class="small muted">${esc(i.attribute || '')}${i.category ? ' · ' + esc(i.category) : ''}</div></td><td>${esc(i.uom || '')}</td>
       ${adm ? `<td class="num private">${U.num(i.buy_price) ? U.price(i.buy_price) : '—'}</td>` : ''}<td class="num">${U.num(i.sell_price) ? U.price(i.sell_price) : '—'}</td>${adm ? `<td class="private small">${esc(supName(i.supplier_id))}</td>` : ''}
-      <td class="num">${stq ? `<span class="chip returned">${U.qty(stq)}</span>` : '—'}</td><td class="num">${used(i.id)}×</td><td><a class="btn sm" href="#/items?edit=${i.id}">Edit</a></td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">No items yet — they are added when you save your first RFQ.</td></tr>'}</tbody></table></div></div>`;
+      <td class="num">${stq ? `<span class="chip returned">${U.qty(stq)}</span>` : '—'}</td><td class="num">${used(i.id)}×</td><td><a class="btn sm" href="#/items?edit=${i.id}">Edit</a></td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">No items yet — they are added when you save your first RFQ or import an Excel sheet.</td></tr>'}</tbody></table></div></div>`;
+  };
+  A.cancelexcel = () => {
+    P._excelRows = [];
+    rerender();
+  };
+  A.confirmexcel = async () => {
+    const rows = P._excelRows || [];
+    if (!rows.length) throw new Error('No Excel items to import.');
+    const adm = isAdmin();
+    const inserted = [];
+
+    for (const r of rows) {
+      const code = await DB.rpc('next_doc_no', { p_kind: 'item' });
+      const item = {
+        id: U.uuid(),
+        code,
+        description: r.description,
+        attribute: r.attribute || '',
+        uom: r.uom || 'NOS',
+        category: r.category || '',
+        sell_price: U.num(r.sell_price),
+        notes: r.notes || '',
+      };
+      if (adm) {
+        item.buy_price = U.num(r.buy_price);
+        item.supplier_id = r.supplier_id || null;
+      }
+      await DB.insert('items', item);
+      S.d.items.push(item);
+      inserted.push(item);
+    }
+
+    P._excelRows = [];
+    await log(`imported ${inserted.length} item(s) from Excel`);
+    toast(`Added ${inserted.length} item(s) to item list`);
+    rerender();
   };
   F.item = async (f, v) => {
     const row = { description: v.description.trim(), attribute: v.attribute || '', uom: v.uom || 'NOS', category: v.category || '', sell_price: U.num(v.sell_price), notes: v.notes || '' };
